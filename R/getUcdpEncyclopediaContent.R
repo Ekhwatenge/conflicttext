@@ -94,7 +94,8 @@ getUcdpEncyclopediaContent <- function(id, endpoint, timeout = 10) {
   # Add entity metadata
   meta.ls <- list(
     entity_id = as.character(id),
-    entity_type = endpoint
+    entity_type = endpoint,
+    date_retrieved = Sys.time()
   )
 
   result.ls <- c(meta.ls, content.flat.ls)
