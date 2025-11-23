@@ -2,7 +2,7 @@
 #'
 #' Retrieves articles and metadata from the ReliefWeb API for a specified theme
 #' and optionally filtered by country. Handles pagination automatically for large
-#' result sets.
+#' result sets. Returns structured error details if any fetch fails.
 #'
 #' @param appname Character. ReliefWeb API appname credential.
 #' @param theme Character. Theme/topic as listed by ReliefWeb (e.g., "Mine Action").
@@ -12,12 +12,11 @@
 #'   Can be a Date object (e.g., as.Date("2024-06-01")), POSIXct/POSIXlt object,
 #'   or character string in ISO format. Will be converted to UTC timezone.
 #'
-#' @return A list containing two data frames:
+#' @return A list containing two data frames and an errors list:
 #'   \itemize{
-#'     \item articles.df: Data frame with columns id, uuid, url, origin, title,
-#'       date_original, date_created, date_changed, country, primary_country,
-#'       source, format, language, headline_title, headline_summary, text
+#'     \item articles.df: Data frame with relevant columns
 #'     \item no_text.df: Data frame with URLs that had no text content
+#'     \item errors: List of URLs and error messages for failed article fetches
 #'   }
 #' @export
 #'
@@ -56,9 +55,7 @@ getReliefWebArticles <- function(appname, theme, country = NULL, date.from = NUL
 
   # Convert date.from to ISO 8601 format if provided
   if (!is.null(date.from)) {
-    if (inherits(date.from, "Date")) {
-      date.from <- as.POSIXct(date.from, tz = "UTC")
-    } else if (inherits(date.from, c("POSIXct", "POSIXlt"))) {
+    if (inherits(date.from, "Date") || inherits(date.from, c("POSIXct", "POSIXlt"))) {
       date.from <- as.POSIXct(date.from, tz = "UTC")
     } else if (is.character(date.from)) {
       tryCatch(
@@ -72,7 +69,6 @@ getReliefWebArticles <- function(appname, theme, country = NULL, date.from = NUL
     } else {
       stop("Argument 'date.from' must be a Date, POSIXct, POSIXlt, or character object")
     }
-
     date.from.formatted <- format(date.from, format = "%Y-%m-%dT%H:%M:%S+00:00")
   } else {
     date.from.formatted <- NULL
@@ -80,8 +76,6 @@ getReliefWebArticles <- function(appname, theme, country = NULL, date.from = NUL
 
   # Build initial request with theme filter
   base.url <- "https://api.reliefweb.int/v2/reports"
-
-  # Start with theme filter
   condition.index <- 0
   req <- httr2::request(base.url) |>
     httr2::req_url_query(
@@ -120,14 +114,9 @@ getReliefWebArticles <- function(appname, theme, country = NULL, date.from = NUL
       httr2::req_url_query(!!!query.params)
   }
 
-  # Get initial response to determine total count
   filter.msg <- paste0("theme: ", theme)
-  if (!is.null(country)) {
-    filter.msg <- paste0(filter.msg, ", country: ", country)
-  }
-  if (!is.null(date.from.formatted)) {
-    filter.msg <- paste0(filter.msg, ", from: ", date.from.formatted)
-  }
+  if (!is.null(country)) filter.msg <- paste0(filter.msg, ", country: ", country)
+  if (!is.null(date.from.formatted)) filter.msg <- paste0(filter.msg, ", from: ", date.from.formatted)
   message("Fetching initial batch of reports (", filter.msg, ")...")
 
   initial.resp <- httr2::req_perform(req)
@@ -135,9 +124,8 @@ getReliefWebArticles <- function(appname, theme, country = NULL, date.from = NUL
     httr2::resp_body_json()
 
   total.count <- initial.content$totalCount
-  message("Total reports available: ", total.count)
 
-  # Collect all report URLs with pagination
+  message("Total reports available: ", total.count)
   all.hrefs <- purrr::map(initial.content$data, "href") |>
     purrr::flatten_chr()
 
@@ -145,169 +133,63 @@ getReliefWebArticles <- function(appname, theme, country = NULL, date.from = NUL
   if (total.count > 1000) {
     n.pages <- ceiling((total.count - 1000) / 1000)
     message("Fetching ", n.pages, " additional page(s)...")
-
     offsets <- seq(from = 1000, by = 1000, length.out = n.pages)
-
     additional.hrefs <- purrr::map(
       .x = offsets,
       .f = function(offset) {
         req.page <- req |>
           httr2::req_url_query(offset = offset)
-
         resp.page <- httr2::req_perform(req.page)
         content.page <- resp.page |> httr2::resp_body_json()
-
-        purrr::map(content.page$data, "href") |>
-          purrr::flatten_chr()
+        purrr::map(content.page$data, "href") |> purrr::flatten_chr()
       }
-    ) |>
-      purrr::flatten_chr()
-
+    ) |> purrr::flatten_chr()
     all.hrefs <- c(all.hrefs, additional.hrefs)
+  }
+
+  if (length(all.hrefs) == 0) {
+    warning("No articles found for the given parameters")
+    return(list(
+      articles.df = tibble::tibble(),
+      no_text.df = tibble::tibble(),
+      errors = list()
+    ))
   }
 
   message("Retrieving full text for ", length(all.hrefs), " reports...")
 
-  # Fetch full content for each article
+  # Fetch full content for each article, collecting errors
+  errors <- list()
   articles.ls <- purrr::map(
     .x = all.hrefs,
     .f = function(href) {
       tryCatch(
         {
-          resp <- httr2::request(href) |>
-            httr2::req_perform()
-
-          content <- resp |>
-            httr2::resp_body_json()
-
-          # Validate response structure
+          resp <- httr2::request(href) |> httr2::req_perform()
+          content <- resp |> httr2::resp_body_json()
           if (is.null(content$data) || is.null(content$data[[1]]$fields)) {
-            warning("Invalid response structure for URL: ", href)
+            msg <- paste("Invalid response structure for URL:", href)
+            warning(msg)
+            errors[[length(errors) + 1]] <<- list(type="structure", url=href, msg=msg)
             return(NULL)
           }
 
           fields <- content$data[[1]]$fields
-
-          # Extract id (numeric ReliefWeb ID)
-          id.str <- if (!is.null(fields$id)) {
-            as.character(fields$id)
-          } else {
-            NA_character_
-          }
-
-          # Extract uuid
-          uuid.str <- if (!is.null(fields$uuid)) {
-            as.character(fields$uuid)
-          } else {
-            NA_character_
-          }
-
-          # Extract origin URL (original article URL)
-          url.str <- if (!is.null(fields$url_alias) && length(fields$url_alias) > 0) {
-            as.character(fields$url_alias[[1]])
-          } else {
-            NA_character_
-          }
-
-          # Extract origin URL (original article URL)
-          origin.str <- if (!is.null(fields$origin) && length(fields$origin) > 0) {
-            as.character(fields$origin[[1]])
-          } else {
-            NA_character_
-          }
-
-          # Extract title
-          title.str <- if (!is.null(fields$title)) {
-            as.character(fields$title)
-          } else {
-            NA_character_
-          }
-
-          # Extract dates
-          date.original <- if (!is.null(fields$date$original)) {
-            as.character(fields$date$original)
-          } else {
-            NA_character_
-          }
-
-          date.created <- if (!is.null(fields$date$created)) {
-            as.character(fields$date$created)
-          } else {
-            NA_character_
-          }
-
-          date.changed <- if (!is.null(fields$date$changed)) {
-            as.character(fields$date$changed)
-          } else {
-            NA_character_
-          }
-
-          # Extract country (all countries mentioned)
-          country.str <- if (!is.null(fields$country) && length(fields$country) > 0) {
-            purrr::map_chr(fields$country, "name") |>
-              paste(collapse = " - ")
-          } else {
-            NA_character_
-          }
-
-          # Extract country (all countries mentioned)
-          country.iso.str <- if (!is.null(fields$country) && length(fields$country) > 0) {
-            purrr::map_chr(fields$country, "iso3") |>
-              toupper() |>
-              paste(collapse = " - ")
-          } else {
-            NA_character_
-          }
-
-          # Extract primary country
-          primary.country.str <- if (!is.null(fields$primary_country) &&
-                                     length(fields$primary_country) > 0) {
-            if (!is.null(fields$primary_country$name)) {
-              as.character(fields$primary_country$name)
-            } else {
-              NA_character_
-            }
-          } else {
-            NA_character_
-          }
-
-          # Extract source
-          source.str <- if (!is.null(fields$source) && length(fields$source) > 0) {
-            purrr::map_chr(fields$source, "name") |>
-              paste(collapse = " - ")
-          } else {
-            NA_character_
-          }
-
-          # Extract format
-          format.str <- if (!is.null(fields$format) && length(fields$format) > 0) {
-            if (!is.null(fields$format[[1]]$name)) {
-              as.character(fields$format[[1]]$name)
-            } else {
-              NA_character_
-            }
-          } else {
-            NA_character_
-          }
-
-          # Extract language
-          language.str <- if (!is.null(fields$language) && length(fields$language) > 0) {
-            if (!is.null(fields$language[[1]]$name)) {
-              as.character(fields$language[[1]]$name)
-            } else {
-              NA_character_
-            }
-          } else {
-            NA_character_
-          }
-
-          # Extract body text
-          text.str <- if (!is.null(fields$body)) {
-            as.character(fields$body)
-          } else {
-            NA_character_
-          }
-
+          id.str <- if (!is.null(fields$id)) as.character(fields$id) else NA_character_
+          uuid.str <- if (!is.null(fields$uuid)) as.character(fields$uuid) else NA_character_
+          url.str <- if (!is.null(fields$url_alias) && length(fields$url_alias) > 0) as.character(fields$url_alias[[1]]) else NA_character_
+          origin.str <- if (!is.null(fields$origin) && length(fields$origin) > 0) as.character(fields$origin[[1]]) else NA_character_
+          title.str <- if (!is.null(fields$title)) as.character(fields$title) else NA_character_
+          date.original <- if (!is.null(fields$date$original)) as.character(fields$date$original) else NA_character_
+          date.created <- if (!is.null(fields$date$created)) as.character(fields$date$created) else NA_character_
+          date.changed <- if (!is.null(fields$date$changed)) as.character(fields$date$changed) else NA_character_
+          country.str <- if (!is.null(fields$country) && length(fields$country) > 0) purrr::map_chr(fields$country, "name") |> paste(collapse = " - ") else NA_character_
+          country.iso.str <- if (!is.null(fields$country) && length(fields$country) > 0) purrr::map_chr(fields$country, "iso3") |> toupper() |> paste(collapse = " - ") else NA_character_
+          primary.country.str <- if (!is.null(fields$primary_country) && length(fields$primary_country) > 0 && !is.null(fields$primary_country$name)) as.character(fields$primary_country$name) else NA_character_
+          source.str <- if (!is.null(fields$source) && length(fields$source) > 0) purrr::map_chr(fields$source, "name") |> paste(collapse = " - ") else NA_character_
+          format.str <- if (!is.null(fields$format) && length(fields$format) > 0 && !is.null(fields$format[[1]]$name)) as.character(fields$format[[1]]$name) else NA_character_
+          language.str <- if (!is.null(fields$language) && length(fields$language) > 0 && !is.null(fields$language[[1]]$name)) as.character(fields$language[[1]]$name) else NA_character_
+          text.str <- if (!is.null(fields$body)) as.character(fields$body) else NA_character_
           result.ls <- list(
             id = id.str,
             uuid = uuid.str,
@@ -325,42 +207,31 @@ getReliefWebArticles <- function(appname, theme, country = NULL, date.from = NUL
             language = language.str,
             text = text.str
           )
-
           return(result.ls)
         },
         error = function(e) {
-          warning("Failed to fetch article from URL: ", href, " - Error: ", e$message)
+          msg <- paste("Failed to fetch article from URL:", href, "Error:", e$message)
+          warning(msg)
+          errors[[length(errors) + 1]] <<- list(type="fetch", url=href, msg=e$message)
           return(NULL)
         }
       )
     }
   )
 
-  # Remove NULL entries (failed requests)
   articles.ls <- purrr::compact(articles.ls)
-
-  # Separate successful and failed retrievals based on text availability
-  has.text <- purrr::map_lgl(
-    .x = articles.ls,
-    .f = function(x) !is.na(x$text) && nchar(x$text) > 0
-  )
-
-  articles.df <- articles.ls[has.text] |>
-    purrr::map_dfr(tibble::as_tibble)
-
-  no.text.df <- tibble::tibble(
-    url = purrr::map_chr(articles.ls[!has.text], "url")
-  )
+  has.text <- purrr::map_lgl(.x = articles.ls, .f = function(x) !is.na(x$text) && nchar(x$text) > 0)
+  articles.df <- articles.ls[has.text] |> purrr::map_dfr(tibble::as_tibble)
+  no.text.df <- tibble::tibble(url = purrr::map_chr(articles.ls[!has.text], "url"))
 
   message("Successfully retrieved ", nrow(articles.df), " unique articles")
   if (nrow(no.text.df) > 0) {
     warning(nrow(no.text.df), " reports had no text content")
   }
 
-  result.ls <- list(
+  return(list(
     articles.df = articles.df,
-    no_text.df = no.text.df
-  )
-
-  return(result.ls)
+    no_text.df = no.text.df,
+    errors = errors
+  ))
 }
