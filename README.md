@@ -1,21 +1,24 @@
 # conflicttext
 
-This package contains R functions for collecting conflict and humanitarian text data from multiple sources including ReliefWeb and the Uppsala Conflict Data Program (UCDP) Encyclopedia.
+This package provides R functions to collect conflict and humanitarian text data from multiple sources such as ReliefWeb and the Uppsala Conflict Data Program (UCDP) Encyclopedia.
 
 ## Installation
 
-You can install the development version from GitHub:
+To install the development version from GitHub, use:
 
 ```r
-# install.packages("remotes")
+# If the remotes package isn't installed:
+install.packages("remotes")
 remotes::install_github("guyschvitz/conflicttext")
 ```
 
 ## Usage
 
-### ReliefWeb Articles
+Load the package and see some example workflows below:
 
-Retrieve articles from ReliefWeb by theme and optionally filter by country:
+### Fetching ReliefWeb Articles
+
+Retrieve articles by theme, optionally filtering by country and date:
 
 ```r
 library(conflicttext)
@@ -26,7 +29,7 @@ articles <- getReliefWebArticles(
   theme = "Mine Action"
 )
 
-# Get articles for a specific country and date range
+# Get articles for Syria, within a specific date range
 syria_articles <- getReliefWebArticles(
   appname = "myapp",
   theme = "Mine Action",
@@ -35,18 +38,18 @@ syria_articles <- getReliefWebArticles(
 )
 ```
 
-### UCDP Encyclopedia
+### Fetching UCDP Encyclopedia Entries
 
-Retrieve encyclopedia entries from UCDP:
+Retrieve entries for countries or actors:
 
 ```r
-# Get country entry
+# Get a country entry (e.g., Cameroon)
 cameroon <- getUcdpEncyclopediaContent(
   id = 471,
   endpoint = "country"
 )
 
-# Get actor entry
+# Get an actor entry
 actor <- getUcdpEncyclopediaContent(
   id = 83,
   endpoint = "actor"
@@ -55,8 +58,10 @@ actor <- getUcdpEncyclopediaContent(
 
 ### Helper Functions
 
+Additional helpful functions include:
+
 ```r
-# Get list of ReliefWeb countries
+# List ReliefWeb countries
 countries <- getReliefWebCountries(appname = "myapp")
 
 # Get UCDP country IDs (non-microstates active since 1989)
@@ -65,21 +70,16 @@ country_ids <- getUcdpCountryIds()
 
 ## API Credentials
 
-### ReliefWeb
-
-You need an `appname` parameter for ReliefWeb API requests. Use your domain name or app name (e.g., "myproject.com" or "research_project").
-For more information: See: https://reliefweb.int/help/api 
-
-### UCDP
-
-No credentials required for UCDP Encyclopedia API.
+- **ReliefWeb:** The `appname` parameter is required for API access. Use a valid application or domain name (e.g., "myproject.com").
+  - Learn more: [ReliefWeb API Help](https://reliefweb.int/help/api)
+- **UCDP:** No credentials needed for encyclopedia API.
 
 ## Features
 
-- Automatic pagination handling for large datasets
-- Robust error handling and progress messages
-- Rich metadata extraction for vector database integration
-- Designed for RAG (Retrieval Augmented Generation) applications
+- Automatic handling of paginated requests for large datasets
+- Robust error handling and progress reporting
+- Detailed metadata extraction for vector database / machine learning tasks
+- Designed for Retrieval Augmented Generation (RAG) workflows
 
 ## License
 
